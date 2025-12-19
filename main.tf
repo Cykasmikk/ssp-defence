@@ -88,25 +88,27 @@ resource "google_cloud_tasks_queue" "primary_queue" {
 
 # 6. Workflows (Updated SAs)
 resource "google_workflows_workflow" "worker_primary" {
-  name            = "ssp-worker-primary"
-  region          = var.primary_region
-  service_account = google_service_account.sa_worker.id # Runs as Worker
-  source_contents = templatefile("${path.module}/worker.yaml", {
+  name                = "ssp-worker-primary"
+  region              = var.primary_region
+  deletion_protection = false
+  service_account     = google_service_account.sa_worker.id # Runs as Worker
+  source_contents     = templatefile("${path.module}/worker.yaml", {
     bucket = google_storage_bucket.ssp_bucket.name
   })
 }
 
 resource "google_workflows_workflow" "dispatcher_primary" {
-  name            = "ssp-dispatcher-primary"
-  region          = var.primary_region
-  service_account = google_service_account.sa_dispatcher.id # Runs as Dispatcher
-  source_contents = templatefile("${path.module}/dispatcher.yaml", {
+  name                = "ssp-dispatcher-primary"
+  region              = var.primary_region
+  deletion_protection = false
+  service_account     = google_service_account.sa_dispatcher.id # Runs as Dispatcher
+  source_contents     = templatefile("${path.module}/dispatcher.yaml", {
     project = var.project_id,
     region  = var.primary_region,
     queue   = google_cloud_tasks_queue.primary_queue.name,
     worker  = google_workflows_workflow.worker_primary.name,
     # Injecting the Dispatcher Email for OIDC Token generation
-    oidc_sa_email = google_service_account.sa_dispatcher.email 
+    oidc_sa_email = google_service_account.sa_dispatcher.email
   })
 }
 

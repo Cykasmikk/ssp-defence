@@ -5,19 +5,21 @@ resource "google_cloud_tasks_queue" "dr_queue" {
 }
 
 resource "google_workflows_workflow" "worker_dr" {
-  name            = "ssp-worker-dr"
-  region          = var.dr_region
-  service_account = google_service_account.sa_worker.id # Worker SA
-  source_contents = templatefile("${path.module}/worker.yaml", {
+  name                = "ssp-worker-dr"
+  region              = var.dr_region
+  deletion_protection = false
+  service_account     = google_service_account.sa_worker.id # Worker SA
+  source_contents     = templatefile("${path.module}/worker.yaml", {
     bucket = google_storage_bucket.ssp_bucket.name
   })
 }
 
 resource "google_workflows_workflow" "dispatcher_dr" {
-  name            = "ssp-dispatcher-dr"
-  region          = var.dr_region
-  service_account = google_service_account.sa_dispatcher.id # Dispatcher SA
-  source_contents = templatefile("${path.module}/dispatcher.yaml", {
+  name                = "ssp-dispatcher-dr"
+  region              = var.dr_region
+  deletion_protection = false
+  service_account     = google_service_account.sa_dispatcher.id # Dispatcher SA
+  source_contents     = templatefile("${path.module}/dispatcher.yaml", {
     project = var.project_id,
     region  = var.dr_region,
     queue   = google_cloud_tasks_queue.dr_queue.name,
