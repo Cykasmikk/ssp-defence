@@ -1,0 +1,21 @@
+main:
+  params: [input]
+  steps:
+    - init:
+        assign:
+          - bucket: "${bucket}"
+
+    - log_start:
+        call: sys.log
+        args:
+          text: '$${"Worker started for control: " + input.control_id}'
+          severity: INFO
+
+    # Placeholder for actual worker logic
+    # This would typically involve:
+    # 1. Reading input info
+    # 2. Calling an AI service (Vertex AI)
+    # 3. Writing results to Storage/Firestore
+    
+    - finish:
+        return: "SUCCESS"

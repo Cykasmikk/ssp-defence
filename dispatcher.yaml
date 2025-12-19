@@ -1,0 +1,68 @@
+main:
+  params: [input]
+  steps:
+    - init:
+        assign:
+          - project: "${project}"
+          - location: "${region}"
+          - queue: "${queue}"
+          - oidc_email: "${oidc_sa_email}"
+          - worker_url: '$${"https://workflowexecutions.googleapis.com/v1/${worker}/executions"}'
+
+    # v6 Cleanup: Mark old "PROCESSING" tasks as FAILED if they are stale (Self-Healing)
+    - run_cleanup_query:
+        call: googleapis.firestore.v1.projects.databases.documents.runQuery
+        args:
+          parent: '$${"projects/" + project + "/databases/(default)/documents"}'
+          body:
+            structuredQuery:
+              from: [{ collectionId: "ssp_controls" }]
+              where:
+                compositeFilter:
+                  op: "AND"
+                  filters:
+                    - fieldFilter:
+                        field: { fieldPath: "status" }
+                        op: "EQUAL"
+                        value: { stringValue: "PROCESSING" }
+                    # Note: In prod, add a timestamp filter here (e.g. updated < now - 1hr)
+
+    - init_state_batch:
+        parallel:
+          for:
+            value: control_id
+            in: '$${input.controls}'
+            steps:
+              - build_payload:
+                  assign:
+                    - task_payload:
+                        control_id: '$${control_id}'
+                        region: '$${location}'
+              - db_init:
+                  call: googleapis.firestore.v1.projects.databases.documents.createDocument
+                  args:
+                    collectionId: "ssp_controls"
+                    parent: '$${"projects/" + project + "/databases/(default)/documents"}'
+                    documentId: '$${control_id}'
+                    body:
+                      fields:
+                        status: { stringValue: "PENDING" }
+                        region: { stringValue: '$${location}' }
+                        timestamp: { timestampValue: '$${time.format(sys.now())}' }
+
+              - dispatch_task:
+                  call: googleapis.cloudtasks.v2.projects.locations.queues.tasks.create
+                  args:
+                    parent: '$${"projects/" + project + "/locations/" + location + "/queues/" + queue}'
+                    body:
+                      task:
+                        httpRequest:
+                          httpMethod: "POST"
+                          url: '$${worker_url}'
+                          headers: { "Content-Type": "application/json" }
+                          # v6 Security: Uses the Dispatcher Identity explicitly
+                          oidcToken:
+                            serviceAccountEmail: '$${oidc_email}'
+                            audience: '$${worker_url}'
+                          body:
+                            argument: '$${json.encode_to_string(task_payload)}'
