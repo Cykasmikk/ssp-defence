@@ -51,6 +51,10 @@ main:
                         concept: { stringValue: '$${default(input.concept, "No concept provided")}' }
                         timestamp: { timestampValue: '$${time.format(sys.now())}' }
 
+              - build_body:
+                  assign:
+                    - request_body:
+                        argument: '$${json.encode_to_string(task_payload)}'
               - dispatch_task:
                   call: googleapis.cloudtasks.v2.projects.locations.queues.tasks.create
                   args:
@@ -65,5 +69,4 @@ main:
                           oidcToken:
                             serviceAccountEmail: '$${oidc_email}'
                             audience: '$${worker_url}'
-                          body:
-                            argument: '$${json.encode_to_string(task_payload)}'
+                          body: '$${base64.encode(text.encode(json.encode_to_string(request_body)))}'

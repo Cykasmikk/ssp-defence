@@ -52,5 +52,5 @@ variable "template_url" {
 variable "model_id" {
   description = "Vertex AI Model ID"
   type        = string
-  default     = "gemini-3.0-pro-002"
+  default     = "gemini-2.0-flash"
 }

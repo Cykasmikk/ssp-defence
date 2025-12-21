@@ -46,3 +46,6 @@ Thumbs.db
 # Backup files
 *.backup
 *.bak
+# Generated SSP files (test outputs)
+ssp-*.md
+*.zip
