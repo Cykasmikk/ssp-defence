@@ -37,7 +37,20 @@ variable "alert_email" {
   type        = string
 }
 
+
 variable "billing_account" {
   description = "The Billing Account ID to associate the budget with"
   type        = string
+}
+
+variable "template_url" {
+  description = "URL for the ASD SSP Template"
+  type        = string
+  default     = "https://www.cyber.gov.au/sites/default/files/2023-03/PROTECTED_System_Security_Plan_Template.docx"
+}
+
+variable "model_id" {
+  description = "Vertex AI Model ID"
+  type        = string
+  default     = "gemini-3.0-pro-002"
 }

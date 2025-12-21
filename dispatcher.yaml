@@ -48,6 +48,7 @@ main:
                       fields:
                         status: { stringValue: "PENDING" }
                         region: { stringValue: '$${location}' }
+                        concept: { stringValue: '$${default(input.concept, "No concept provided")}' }
                         timestamp: { timestampValue: '$${time.format(sys.now())}' }
 
               - dispatch_task:

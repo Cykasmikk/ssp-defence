@@ -4,18 +4,385 @@ main:
     - init:
         assign:
           - bucket: "${bucket}"
+          - model_id: "${model_id}"
+          - template_url: "${template_url}"
+          - control_id: "${input.control_id}" 
+          - project: "${sys.get_env('GOOGLE_CLOUD_PROJECT_ID')}"
+          - location: "${sys.get_env('GOOGLE_CLOUD_LOCATION')}"
+          - db_path: '$${"projects/" + project + "/databases/(default)/documents/ssp_controls/" + control_id}'
+          - sections: ["Executive Summary", "System Overview", "Security Controls", "Access Control", "Risk Management", "Incident Response", "Compliance Statement"]
 
-    - log_start:
-        call: sys.log
+    # 1. Fetch State & Data
+    - get_state:
+        call: googleapis.firestore.v1.projects.databases.documents.get
         args:
-          text: '$${"Worker started for control: " + input.control_id}'
-          severity: INFO
+          name: '$${db_path}'
+        result: control_doc
 
-    # Placeholder for actual worker logic
-    # This would typically involve:
-    # 1. Reading input info
-    # 2. Calling an AI service (Vertex AI)
-    # 3. Writing results to Storage/Firestore
+    - parse_state:
+        assign:
+          - current_status: '$${default(control_doc.fields.status.stringValue, "INITIALIZED")}'
+          - answers: '$${default(control_doc.fields.qualification_answers, {})}'
+          - concept: '$${default(control_doc.fields.concept.stringValue, "No concept provided")}'
+          # Check if template was previously uploaded (for resume scenarios)
+          - template_uploaded: '$${default(control_doc.fields.template_uploaded.booleanValue, false)}'
+
+    # 2. State Machine Routing
+    - check_status:
+        switch:
+          - condition: '$${current_status == "INITIALIZED" or current_status == "QUALIFYING"}'
+            next: phase_qualification
+          - condition: '$${current_status == "AWAITING_QUALIFICATION"}'
+            next: phase_answer_validation
+          - condition: '$${current_status == "QUALIFIED"}'
+            next: phase_research_start
+          - condition: '$${current_status == "RESEARCHED"}'
+            next: phase_section_loop
+          - condition: '$${current_status == "DRAFTED"}'
+            next: phase_format_check
+          - condition: '$${current_status == "COMPLETED"}'
+            return: "ALREADY_COMPLETED"
+        next: unknown_state_error
+
+    # --- PHASE 1: QUALIFICATION ---
+    - phase_qualification:
+        try:
+          steps:
+            - call_qual_agent:
+                call: googleapis.aiplatform.v1.projects.locations.endpoints.generateContent
+                args:
+                  model: '$${"projects/" + project + "/locations/" + location + "/publishers/google/models/" + model_id}'
+                  body:
+                    contents:
+                      - role: "user"
+                        parts:
+                          - text: '$${"Analyze: " + concept + "\n\nGenerate JSON list of 5-7 qualification questions.\nMANDATORY: Classification Level, Project Name, Inherited Controls.\nINHERITANCE LOGIC: If Inherited=Yes, ask for Parent System Name and specific inherited controls.\nFormat: [{text, type, required, options}]. Return ONLY JSON."}'
+                    generationConfig:
+                      responseMimeType: "application/json"
+                result: qual_response
+                retry:
+                    predicate: ${http.default_retry_predicate}
+                    max_retries: 3
+                    backoff: {initial_delay: 2s, max_delay: 60s, multiplier: 2}
+
+            - save_qual_state:
+                call: googleapis.firestore.v1.projects.databases.documents.patch
+                args:
+                  name: '$${db_path}'
+                  updateMask: { fieldPaths: ["status", "qualification_questions"] }
+                  body:
+                    fields:
+                      status: { stringValue: "AWAITING_QUALIFICATION" }
+                      qualification_questions: { stringValue: '$${qual_response.candidates[0].content.parts[0].text}' }
+            
+            - log_instruction:
+                call: sys.log
+                args:
+                   text: "Qualification Questions Generated."
+                   severity: NOTICE
+
+            - return_qual:
+                return: "QUESTIONS_GENERATED"
+        except:
+            as: e
+            return: '$${"Error in Qualification: " + e.message}'
+
+    # --- PHASE 2: VALIDATION ---
+    - phase_answer_validation:
+        steps:
+          - check_completeness:
+              switch:
+                - condition: '$${answers == {}}' 
+                  return: "ERROR: Missing Answers map."
+                - condition: '$${not("classification_level" in answers.mapValue.fields)}'
+                  return: "ERROR: Missing 'classification_level' in answers."
+                - condition: '$${not("project_name" in answers.mapValue.fields)}'
+                  return: "ERROR: Missing 'project_name' in answers."
+          - set_qualified:
+              call: googleapis.firestore.v1.projects.databases.documents.patch
+              args:
+                name: '$${db_path}'
+                updateMask: { fieldPaths: ["status"] }
+                body:
+                  fields: { status: { stringValue: "QUALIFIED" } }
+              next: phase_research_start
+
+    # --- PHASE 3: DEEP RESEARCH + TEMPLATE FETCH ---
+    - phase_research_start:
+        try:
+          steps:
+            - extract_data:
+                assign:
+                  - class_level: '$${answers.mapValue.fields.classification_level.stringValue}'
+                  - inherited: '$${answers.mapValue.fields.inherited_controls.booleanValue}'
+                  - proj_name: '$${answers.mapValue.fields.project_name.stringValue}'
+
+            # TEMPLATE DOWNLOAD & UPLOAD LOGIC
+            - fetch_and_upload_template:
+                try:
+                  steps:
+                     - get_template_bytes:
+                         call: http.get
+                         args:
+                           url: '$${template_url}'
+                           return_response_body_as_bytes: true
+                         result: template_resp
+                     
+                     - upload_template_gcs:
+                         call: googleapis.storage.v1.objects.insert
+                         args:
+                           bucket: '$${bucket}'
+                           name: '$${control_id + "_template.docx"}'
+                           body: '$${template_resp.body}'
+                         result: up_res
+                     
+                     - set_flag:
+                         assign:
+                           - template_uploaded: true
+                except:
+                   as: e
+                   # Proceed without template if fail, but log it
+                   assign:
+                     - template_uploaded: false
+            
+            - perform_research:
+                call: googleapis.aiplatform.v1.projects.locations.endpoints.generateContent
+                args:
+                  model: '$${"projects/" + project + "/locations/" + location + "/publishers/google/models/" + model_id}'
+                  body:
+                    contents:
+                      - role: "user"
+                        parts:
+                          - text: '$${"RESEARCH TASK: Project " + proj_name + " at " + class_level + " classification.\nInherited: " + string(inherited) + "\n\n1. List ASD Essential Eight controls for " + class_level + ".\n2. Doc requirements.\n3. Handling instructions.\n\nOUTPUT FORMAT: JSON with keys: {summary: string, citations: [{title, url, date}]}.\nREQUIREMENT: Every claim must be supported by a citation."}'
+                    tools:
+                      - googleSearchRetrieval: {}
+                    generationConfig:
+                      responseMimeType: "application/json"
+                result: research_res
+                retry:
+                    predicate: ${http.default_retry_predicate}
+                    max_retries: 3
+            
+            - parse_research:
+                 assign:
+                    - res_json: '$${json.decode(research_res.candidates[0].content.parts[0].text)}'
+                    - research_summary: '$${res_json.summary}'
+                    - citations_str: '$${json.encode_to_string(res_json.citations)}'
+
+            - save_research:
+                call: googleapis.firestore.v1.projects.databases.documents.patch
+                args:
+                  name: '$${db_path}'
+                  updateMask: { fieldPaths: ["status", "research_context", "source_metadata", "template_uploaded"] }
+                  body:
+                    fields:
+                      status: { stringValue: "RESEARCHED" }
+                      research_context: { stringValue: '$${research_summary}' }
+                      source_metadata: { stringValue: '$${citations_str}' }
+                      template_uploaded: { booleanValue: '$${template_uploaded}' }
+                next: phase_section_loop
+        except:
+           as: e
+           return: '$${"Error in Research: " + e.message}'
+
+    # --- PHASE 4: SECTION LOOP ---
+    - phase_section_loop:
+        steps:
+          - load_context:
+              assign:
+                 - research_ctx: '$${control_doc.fields.research_context.stringValue}'
+                 - full_doc: "" 
+                 - proj_name: '$${default(answers.mapValue.fields.project_name.stringValue, "Project")}'
+                 - class_level: '$${default(answers.mapValue.fields.classification_level.stringValue, "UNCLASSIFIED")}'
+                 - inherited: '$${default(answers.mapValue.fields.inherited_controls.booleanValue, false)}'
+
+          - loop_sections:
+              for:
+                value: section_name
+                in: '$${sections}'
+                steps:
+                  - draft_section:
+                      try:
+                        call: googleapis.aiplatform.v1.projects.locations.endpoints.generateContent
+                        args:
+                          model: '$${"projects/" + project + "/locations/" + location + "/publishers/google/models/" + model_id}'
+                          body:
+                            contents:
+                              - role: "user"
+                                parts:
+                                  - text: '$${"WRITE SECTION: " + section_name + "\nProject: " + proj_name + "\nClassification: " + class_level + "\nInherited: " + string(inherited) + "\nResearch: " + research_ctx + "\n\nINSTRUCTIONS:\n1. Markovian Draft.\n2. CITE SOURCES.\n3. ENSURE IMPLEMENTABILITY."}'
+                        result: draft_res
+                        retry:
+                            predicate: ${http.default_retry_predicate}
+                            max_retries: 3
+                            backoff: {initial_delay: 2s, max_delay: 60s, multiplier: 2}
+                      except:
+                         as: e
+                         assign:
+                           - draft_text: "Error generating section"
+
+                  - get_draft_text:
+                      assign:
+                        - draft_text: '$${default(draft_res.candidates[0].content.parts[0].text, "Error generation content")}'
+
+                  # SUB-WORKFLOW: DUAL REVIEW
+                  - review_process:
+                      call: sub_dual_review
+                      args:
+                        content: '$${draft_text}'
+                        research: '$${research_ctx}'
+                        project: '$${project}'
+                        location: '$${location}'
+                        model_id: '$${model_id}'
+                      result: final_section_text
+
+                  - append_content:
+                      assign:
+                        - full_doc: '$${full_doc + "\n\n# " + section_name + "\n" + final_section_text}'
+          
+          - save_draft:
+              call: googleapis.firestore.v1.projects.databases.documents.patch
+              args:
+                name: '$${db_path}'
+                updateMask: { fieldPaths: ["status", "full_document"] }
+                body:
+                   fields:
+                      status: { stringValue: "DRAFTED" }
+                      full_document: { stringValue: '$${full_doc}' }
+              next: phase_format_check
+
+    # --- PHASE 5: FORMAT CHECK (Multimodal) ---
+    - phase_format_check:
+        steps:
+           - define_prompt_parts:
+               assign:
+                  - check_parts:
+                      - text: '$${"TEMPLATE VALIDATION:\nRequired Sections: " + string(sections) + ".\n\nCompare the document below against the standard structure (and the attached Template if available).\n\nGenerated Doc:\n" + full_doc + "\n\nReturn PASSED or FAILED with reasons."}'
+           
+           - attach_template_if_exists:
+               switch:
+                  - condition: '$${template_uploaded}'
+                    assign:
+                       - check_parts: '$${list.concat(check_parts, [{"fileData": {"mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "fileUri": "gs://" + bucket + "/" + control_id + "_template.docx"}}])}'
+
+           - check_format:
+               call: googleapis.aiplatform.v1.projects.locations.endpoints.generateContent
+               args:
+                  model: '$${"projects/" + project + "/locations/" + location + "/publishers/google/models/" + model_id}'
+                  body:
+                    contents:
+                       - role: "user"
+                         parts: '$${check_parts}'
+               result: format_res
+               retry:
+                   predicate: ${http.default_retry_predicate}
+                   max_retries: 3
+
+           - log_format:
+                call: sys.log
+                args:
+                   text: '$${"Format Check Result: " + format_res.candidates[0].content.parts[0].text}'
+           - next_step:
+                next: phase_finalize
+
+    # --- PHASE 6: FINALIZE ---
+    - phase_finalize:
+        try:
+          steps:
+            - upload_gcs:
+                call: googleapis.storage.v1.objects.insert
+                args:
+                  bucket: '$${bucket}'
+                  name: '$${control_id + "_Submitted_SSP.md"}'
+                  body: '$${full_doc}'
+                retry:
+                   predicate: ${http.default_retry_predicate}
+                   max_retries: 5
+            
+            - mark_complete:
+                call: googleapis.firestore.v1.projects.databases.documents.patch
+                args:
+                  name: '$${db_path}'
+                  updateMask: { fieldPaths: ["status"] }
+                  body:
+                    fields:
+                      status: { stringValue: "COMPLETED" }
+            - return_success:
+                return: "SSP GENERATION SUCCESSFUL"
+        except:
+            as: e
+            return: '$${"Error in Finalization: " + e.message}'
     
-    - finish:
-        return: "SUCCESS"
+    - unknown_state_error:
+        return: "Error: Unknown State"
+
+# --- SUBWORKFLOW: DUAL REVIEW ---
+sub_dual_review:
+  params: [content, research, project, location, model_id]
+  steps:
+    - init:
+        assign:
+          - current_content: '$${content}'
+          - attempt: 0
+
+    - review_loop_start:
+        switch:
+            - condition: '$${attempt >= 3}'
+              return: '$${current_content}'
+
+    # 1. FACTUAL + TECH + IMPLEMENTABILITY + TEMPORAL Check
+    - factual_check:
+        try:
+            call: googleapis.aiplatform.v1.projects.locations.endpoints.generateContent
+            args:
+              model: '$${"projects/" + project + "/locations/" + location + "/publishers/google/models/" + model_id}'
+              body:
+                contents:
+                  - role: "user"
+                    parts:
+                       # STRICT RECENCY CHECK ADDED
+                       - text: '$${"MULTI-CHECK:\nContent:\n" + current_content + "\n\n1. Verify Facts/Citations.\n2. CHECK RECENCY: Sites must be 2023+ (or 2024+ prefer). Flag outdated info.\n3. Verify Service Names/APIs.\n4. Verify Implementability.\n\nFix errors. Return ONLY fixed content."}'
+                tools:
+                  - googleSearchRetrieval: {}
+            result: fact_res
+            assign:
+              - current_content: '$${fact_res.candidates[0].content.parts[0].text}'
+            retry:
+                predicate: ${http.default_retry_predicate}
+                max_retries: 3
+        except:
+             as: e 
+             next: quality_check
+
+    # 2. QUALITY Check
+    - quality_check:
+        try:
+            call: googleapis.aiplatform.v1.projects.locations.endpoints.generateContent
+            args:
+              model: '$${"projects/" + project + "/locations/" + location + "/publishers/google/models/" + model_id}'
+              body:
+                contents:
+                   - role: "user"
+                     parts:
+                       - text: '$${"QUALITY CHECK: Score 0-100. If < 90, Rewrite. Return JSON {score, improved_content}."}'
+                generationConfig:
+                   responseMimeType: "application/json"
+            result: qual_res
+            assign:
+              - q_json: '$${json.decode(qual_res.candidates[0].content.parts[0].text)}'
+            retry:
+                predicate: ${http.default_retry_predicate}
+                max_retries: 3
+        except:
+             as: e
+             return: '$${current_content}'
+
+    - decision:
+        switch:
+          - condition: '$${q_json.score >= 90}'
+            return: '$${q_json.improved_content}'
+          - condition: '$${q_json.score < 90}'
+            assign:
+              - current_content: '$${q_json.improved_content}'
+              - attempt: '$${attempt + 1}'
+            next: review_loop_start

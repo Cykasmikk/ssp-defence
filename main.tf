@@ -93,7 +93,9 @@ resource "google_workflows_workflow" "worker_primary" {
   deletion_protection = false
   service_account     = google_service_account.sa_worker.id # Runs as Worker
   source_contents     = templatefile("${path.module}/worker.yaml", {
-    bucket = google_storage_bucket.ssp_bucket.name
+    bucket       = google_storage_bucket.ssp_bucket.name
+    template_url = var.template_url
+    model_id     = var.model_id
   })
 }
 
